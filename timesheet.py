@@ -402,6 +402,29 @@ def load_favorites(cp: CostpointMobile, ts: "TimesheetAutomation",
     return out
 
 
+# A scheduled run often fires the moment the Mac wakes (launchd runs a missed
+# calendar job on wake, sometimes during a dark wake), before Wi-Fi or the VPN is
+# back. Give the network a few minutes instead of failing the day outright.
+# Counted in attempts, not wall-clock time, so a Mac that dozes off again
+# mid-wait just picks up retrying when it wakes.
+NETWORK_ATTEMPTS = 10
+NETWORK_RETRY_SECS = 60
+
+
+def _handshake_with_retry(cp: CostpointMobile) -> str:
+    import time
+    import urllib.error
+    for attempt in range(1, NETWORK_ATTEMPTS + 1):
+        try:
+            return cp.handshake()
+        except (urllib.error.URLError, TimeoutError, ConnectionError, CostpointError) as e:
+            if attempt == NETWORK_ATTEMPTS or isinstance(e, LoginError):
+                raise
+            print(f"Costpoint unreachable ({e}); retry {attempt}/{NETWORK_ATTEMPTS - 1} "
+                  f"in {NETWORK_RETRY_SECS}s.", file=sys.stderr)
+            time.sleep(NETWORK_RETRY_SECS)
+
+
 def connect_and_login(verbose=False) -> CostpointMobile:
     cfg = reload_config()
     if not cfg.host:
@@ -416,7 +439,7 @@ def connect_and_login(verbose=False) -> CostpointMobile:
               "COSTPOINT_PASSWORD in .env or the environment.", file=sys.stderr)
         sys.exit(2)
     cp = CostpointMobile(cfg.host, system, verbose=verbose)
-    print(f"Handshake… server version {cp.handshake()}")
+    print(f"Handshake… server version {_handshake_with_retry(cp)}")
     try:
         cp.login(user, password)
         print(f"Logged in as {user}.")
@@ -553,7 +576,10 @@ def fill_day(day: date, charge: str | None = None, hours: float | None = None,
 
     cp = connect_and_login(verbose=verbose)
     ts = TimesheetAutomation(cp)
-    period = ts.load_current_period(create_if_missing=write)
+    period = ts.load_current_period(create_if_missing=write and not args.catch_up)
+    if period is None and args.catch_up:
+        print("No timesheet for the current period yet, so nothing earlier to backfill.")
+        return
     if period is None:
         return {"ok": False, "label": label,
                 "message": "No timesheet exists for the current period yet."}
@@ -590,8 +616,13 @@ def main(argv=None):
     p.add_argument("--date", help="Target day YYYY-MM-DD (default: today).")
     p.add_argument("--allow-future", action="store_true",
                    help="Permit a target day after today (normally blocked for the working charge).")
+    p.add_argument("--catch-up", action="store_true",
+                   help="Only backfill earlier weekdays of this period that have no time; "
+                        "never enter today and never sign. Safe to run any number of times.")
     p.add_argument("-v", "--verbose", action="store_true")
     args = p.parse_args(argv)
+    if args.catch_up and args.date:
+        p.error("--catch-up works out its own days; don't combine it with --date.")
     dry = args.dry_run
     write = args.save and not dry
 
@@ -605,7 +636,9 @@ def main(argv=None):
         holiday_name = "PTO (planned in the tray app)"
     print(f"{target:%A %B %d, %Y}"
           f"{' — ' + holiday_name if holiday_name else ''} → '{label}' ({hours_str(args.hours)}h)")
-    if target.weekday() >= 5:
+    if args.catch_up:
+        print("Catch-up run: backfilling missed weekdays only.")
+    elif target.weekday() >= 5:
         print("Weekend — nothing to do.")
         return
 
@@ -619,7 +652,10 @@ def main(argv=None):
 
     # Load the period containing today (current-period codes from openApp); on the
     # first day of a period the timesheet may not exist yet — create it if writing.
-    period = ts.load_current_period(create_if_missing=write)
+    period = ts.load_current_period(create_if_missing=write and not args.catch_up)
+    if period is None and args.catch_up:
+        print("No timesheet for the current period yet, so nothing earlier to backfill.")
+        return
     if period is None:
         print("No timesheet exists for the current period yet (first day). "
               "Re-run with --save to create it and enter time.")
@@ -627,6 +663,19 @@ def main(argv=None):
     print(f"Period {period.period_no}/{period.year} ({period.schedule}) ending "
           f"{period.end_dt}, status {period.status_cd}, {len(period.lines)} line(s)"
           f"{' [server today ' + ts.server_today + ']' if ts.server_today else ''}.")
+
+    if args.catch_up:
+        missed = [d for d in period.weekday_dates()
+                  if d < target and not period.hours_on(period.day_index_for(d))]
+        if not missed:
+            print("Catch-up: every earlier weekday already has time — nothing to do.")
+            return
+        print(f"Catch-up: backfilling {len(missed)} earlier weekday(s) with no "
+              f"time: {', '.join(f'{d:%b %d}' for d in missed)}.")
+        for day in missed:
+            period, _ = _enter_day(cp, ts, period, day, federal,
+                                   CHARGE_CHOICES[args.charge], args.hours, write, plan)
+        return
 
     if period.day_index_for(target) is None:
         print(f"ERROR: {target} is not within the current period (ends {period.end_dt}). "

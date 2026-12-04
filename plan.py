@@ -520,9 +520,16 @@ def daily_command() -> list[str]:
     return _executable(CLI_EXECUTABLE, "timesheet.py") + ["--save"]
 
 
+def catchup_command() -> list[str]:
+    """argv for the morning safety net: backfill missed days, never today."""
+    return _executable(CLI_EXECUTABLE, "timesheet.py") + ["--save", "--catch-up"]
+
+
 # ── the launch agents ─────────────────────────────────────────────────────────
 #   com.costpoint-timesheet.daily   weekdays at the hour you pick: file and sign
 #   com.costpoint-timesheet.tray    at login: the menu bar app
+#   com.costpoint-timesheet.catchup at login and weekday mornings: backfill any
+#                                   earlier weekday the daily run missed
 #
 # Both plists are generated here rather than by an install script, so the app
 # can repair them itself — dragging Costpoint Timesheet.app to a new folder
@@ -533,10 +540,13 @@ TRAY_LABEL = "com.costpoint-timesheet.tray"
 LAUNCH_AGENTS_DIR = os.path.expanduser("~/Library/LaunchAgents")
 DAILY_PLIST = os.path.join(LAUNCH_AGENTS_DIR, f"{DAILY_LABEL}.plist")
 TRAY_PLIST = os.path.join(LAUNCH_AGENTS_DIR, f"{TRAY_LABEL}.plist")
+CATCHUP_LABEL = "com.costpoint-timesheet.catchup"
+CATCHUP_PLIST = os.path.join(LAUNCH_AGENTS_DIR, f"{CATCHUP_LABEL}.plist")
 
 DEFAULT_HOUR, DEFAULT_MINUTE = 9, 0
 WEEKDAYS = range(1, 6)                       # launchd: Monday…Friday
 TRAY_RETRY_HOUR = 7                          # see tray_plist() for why
+CATCHUP_TIMES = ((8, 30), (9, 30))           # see catchup_plist() for why
 
 # Kept because deploy.sh and older checkouts import them by these names.
 JOB_LABEL = DAILY_LABEL
@@ -581,6 +591,31 @@ def tray_plist() -> dict:
     }
 
 
+def catchup_plist() -> dict:
+    """The safety net for a daily run that never happened or failed.
+
+    If the Mac is asleep or shut at the daily time, launchd either runs the job
+    on wake (often a dark wake with no network) or, after a shutdown, not at
+    all — and the next chance is the following day's run, after yesterday's
+    time is already late. This job only backfills earlier weekdays that still
+    have no time (`--catch-up`), so it is harmless to run often: at login, and
+    twice each weekday morning, before the next-day cutoff.
+    """
+    return {
+        "Label": CATCHUP_LABEL,
+        "ProgramArguments": catchup_command(),
+        "WorkingDirectory": APP_DIR,
+        "RunAtLoad": True,
+        "StartCalendarInterval": [
+            {"Weekday": wd, "Hour": h, "Minute": m}
+            for wd in WEEKDAYS for (h, m) in CATCHUP_TIMES
+        ],
+        "StandardOutPath": LOG_PATH,
+        "StandardErrorPath": LOG_PATH,
+        "EnvironmentVariables": {"PYTHONUNBUFFERED": "1"},
+    }
+
+
 def _read_plist(path: str) -> dict | None:
     import plistlib
     try:
@@ -610,8 +645,15 @@ def _reload_agent(label: str, path: str) -> None:
     uid = os.getuid()
     subprocess.run(["launchctl", "bootout", f"gui/{uid}/{label}"],
                    capture_output=True, check=False)
-    r = subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", path],
-                       capture_output=True, text=True)
+    # bootout returns before launchd has finished tearing the job down; a
+    # bootstrap in that window fails with "5: Input/output error". Retry briefly.
+    import time
+    for _ in range(10):
+        r = subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", path],
+                           capture_output=True, text=True)
+        if r.returncode == 0:
+            return
+        time.sleep(0.5)
     if r.returncode != 0:
         raise RuntimeError(f"launchctl bootstrap failed: {r.stderr.strip() or r.returncode}")
 
@@ -638,6 +680,7 @@ def sync_agents(managed: bool = False, force: bool = False) -> list[str]:
     for path, want, reload_it in (
         (DAILY_PLIST, daily_plist(hour, minute), True),
         (TRAY_PLIST, tray_plist(), not managed),
+        (CATCHUP_PLIST, catchup_plist(), True),
     ):
         stale = _read_plist(path) != want
         if not stale and not force:
@@ -654,7 +697,8 @@ def remove_agents() -> None:
     """Unload and delete both agents. The app's data in APP_DIR is left alone."""
     import subprocess
     uid = os.getuid()
-    for label, path in ((DAILY_LABEL, DAILY_PLIST), (TRAY_LABEL, TRAY_PLIST)):
+    for label, path in ((DAILY_LABEL, DAILY_PLIST), (TRAY_LABEL, TRAY_PLIST),
+                        (CATCHUP_LABEL, CATCHUP_PLIST)):
         subprocess.run(["launchctl", "bootout", f"gui/{uid}/{label}"],
                        capture_output=True, check=False)
         try:
