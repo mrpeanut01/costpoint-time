@@ -40,7 +40,7 @@ for the root certificates.
 - **Files your time every weekday**, at an hour you pick, on the charge you'd have picked.
 - **🟢 or 🔴 at a glance.** Green means the period is complete. Red means a weekday is missing time.
 - **Click a day to change it.** Each cell cycles work → 🎉 holiday → 🌴 PTO. No dialogs, no forms.
-- **Self-heals.** Laptop asleep, VPN down, long weekend — a catch-up job at login and at 8:30 and 9:30 every weekday morning backfills any weekday the daily run missed, before it counts as late. Runs also wait out a few minutes of no network instead of giving up.
+- **Self-heals.** Laptop asleep, VPN down, long weekend — a catch-up job at login and at 8:30 and 9:30 every weekday morning backfills any weekday the daily run missed, before it counts as late. It also covers the tail of the previous period for up to a week after it ends — filling a missed last day and signing the period once it reconciles. Runs also wait out a few minutes of no network instead of giving up.
 - **Signs the period** on the last working day, but only after auditing that weekdays × hours equals what's actually entered. If it doesn't reconcile, it refuses and tells you why.
 - **Knows the US federal holidays** and pre-fills them, so you're not confirming Thanksgiving every year.
 - **Never pre-files.** A future day records your intent only; the right charge goes in during normal time entry on the day.
