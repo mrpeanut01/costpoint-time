@@ -40,6 +40,10 @@ from costpoint_mobile import (CostpointMobile, Rs, LoginError, MfaRequired,
 # New-line sentinel rowNo the app uses for an unsaved line.
 NEW_LINE_ROW_NO = -59999
 
+# How far back a missed day in the *previous* period is still backfilled.
+# Covers a long weekend after a period ends; anything older is left for a human.
+PREV_PERIOD_MAX_AGE_DAYS = 7
+
 # Everything tenant-specific lives in config.json (see plan.Config) and is
 # discovered at setup, never hardcoded: the server, the length of a working day,
 # and the three charge codes. `udt02` is the project id (DFLT_UDT02_ID from
@@ -226,6 +230,7 @@ class TimesheetAutomation:
                  c.get("TM_CUR_PERIOD_NO_CD"))
         if not all(codes):
             raise CostpointError(f"openApp didn't return current-period codes: {codes}")
+        self.current_codes = codes
         header = self._read_header(*codes)
         if header is None:
             if not create_if_missing:
@@ -233,6 +238,54 @@ class TimesheetAutomation:
             header = self._create_timesheet()
         lines = self._read_lines(header, *codes)
         return Period(header, lines)
+
+    def load_period(self, schedule, year, period_no) -> Period | None:
+        """Load any period by its codes (None if no timesheet exists for it)."""
+        header = self._read_header(schedule, year, period_no)
+        if header is None:
+            return None
+        return Period(header, self._read_lines(header, schedule, year, period_no))
+
+    def reload(self, period: Period) -> Period:
+        """Fresh copy of `period` from the server, whichever period it is."""
+        return self.load_period(period.schedule, period.year, period.period_no) or period
+
+    def period_headers(self, year) -> list[dict]:
+        """Every timesheet header for `year` (same query the tray's history uses)."""
+        cp = self.cp
+        env = cp.api([
+            cp.open_rs(self.app, "", Rs.HEADER),
+            cp.query_rs_data(self.app, "", Rs.HEADER, self.hdr_ctx,
+                             sort=[cp.sort_by("PERIOD_NO_CD", "asc")],
+                             where=[cp.query_cond("YEAR_NO_CD", year)]),
+            cp.get_rs_data(self.app, "", Rs.HEADER, self.hdr_ctx, row_start=0, row_end=99),
+        ])
+        return [_flat(r) for r in _rows(env, "getRSData")]
+
+    def previous_period(self, today: date, max_age_days: int = PREV_PERIOD_MAX_AGE_DAYS
+                        ) -> Period | None:
+        """The period that ended most recently before `today`, if it ended within
+        `max_age_days`. Older periods are left alone: by then a gap is something
+        to fix by hand, not something to fill silently."""
+        best = None
+        for year in {today.year, today.year - 1}:
+            try:
+                headers = self.period_headers(str(year))
+            except CostpointError:
+                continue
+            for h in headers:
+                end = (h.get("END_DT") or "")[:10]
+                if not end:
+                    continue
+                end_d = datetime.strptime(end, "%Y-%m-%d").date()
+                if end_d >= today or (today - end_d).days > max_age_days:
+                    continue
+                if best is None or end > (best.get("END_DT") or "")[:10]:
+                    best = h
+        if best is None:
+            return None
+        return self.load_period(best.get("TS_SCHEDULE_CD"), best.get("YEAR_NO_CD"),
+                                best.get("PERIOD_NO_CD"))
 
     def _where(self, schedule, year, period_no):
         cp = self.cp
@@ -402,6 +455,29 @@ def load_favorites(cp: CostpointMobile, ts: "TimesheetAutomation",
     return out
 
 
+# A scheduled run often fires the moment the Mac wakes (launchd runs a missed
+# calendar job on wake, sometimes during a dark wake), before Wi-Fi or the VPN is
+# back. Give the network a few minutes instead of failing the day outright.
+# Counted in attempts, not wall-clock time, so a Mac that dozes off again
+# mid-wait just picks up retrying when it wakes.
+NETWORK_ATTEMPTS = 10
+NETWORK_RETRY_SECS = 60
+
+
+def _handshake_with_retry(cp: CostpointMobile) -> str:
+    import time
+    import urllib.error
+    for attempt in range(1, NETWORK_ATTEMPTS + 1):
+        try:
+            return cp.handshake()
+        except (urllib.error.URLError, TimeoutError, ConnectionError, CostpointError) as e:
+            if attempt == NETWORK_ATTEMPTS or isinstance(e, LoginError):
+                raise
+            print(f"Costpoint unreachable ({e}); retry {attempt}/{NETWORK_ATTEMPTS - 1} "
+                  f"in {NETWORK_RETRY_SECS}s.", file=sys.stderr)
+            time.sleep(NETWORK_RETRY_SECS)
+
+
 def connect_and_login(verbose=False) -> CostpointMobile:
     cfg = reload_config()
     if not cfg.host:
@@ -416,7 +492,7 @@ def connect_and_login(verbose=False) -> CostpointMobile:
               "COSTPOINT_PASSWORD in .env or the environment.", file=sys.stderr)
         sys.exit(2)
     cp = CostpointMobile(cfg.host, system, verbose=verbose)
-    print(f"Handshake… server version {cp.handshake()}")
+    print(f"Handshake… server version {_handshake_with_retry(cp)}")
     try:
         cp.login(user, password)
         print(f"Logged in as {user}.")
@@ -529,7 +605,7 @@ def _enter_day(cp, ts, period: Period, day: date, federal, charge_override, hour
                    what, write):
         sys.exit(1)
     if write:
-        period = ts.load_current_period(create_if_missing=False) or period
+        period = ts.reload(period)
     return period, True
 
 
@@ -590,8 +666,13 @@ def main(argv=None):
     p.add_argument("--date", help="Target day YYYY-MM-DD (default: today).")
     p.add_argument("--allow-future", action="store_true",
                    help="Permit a target day after today (normally blocked for the working charge).")
+    p.add_argument("--catch-up", action="store_true",
+                   help="Only backfill earlier weekdays of this period that have no time; "
+                        "never enter today and never sign. Safe to run any number of times.")
     p.add_argument("-v", "--verbose", action="store_true")
     args = p.parse_args(argv)
+    if args.catch_up and args.date:
+        p.error("--catch-up works out its own days; don't combine it with --date.")
     dry = args.dry_run
     write = args.save and not dry
 
@@ -605,7 +686,9 @@ def main(argv=None):
         holiday_name = "PTO (planned in the tray app)"
     print(f"{target:%A %B %d, %Y}"
           f"{' — ' + holiday_name if holiday_name else ''} → '{label}' ({hours_str(args.hours)}h)")
-    if target.weekday() >= 5:
+    if args.catch_up:
+        print("Catch-up run: backfilling missed weekdays only.")
+    elif target.weekday() >= 5:
         print("Weekend — nothing to do.")
         return
 
@@ -617,9 +700,22 @@ def main(argv=None):
     cp = connect_and_login(verbose=args.verbose)
     ts = TimesheetAutomation(cp)
 
-    # Load the period containing today (current-period codes from openApp); on the
+    # Load the period containing today (current-period codes from openApp — which
+    # also opens the app, so it has to come before any other query); on the
     # first day of a period the timesheet may not exist yet — create it if writing.
-    period = ts.load_current_period(create_if_missing=write)
+    period = ts.load_current_period(create_if_missing=write and not args.catch_up)
+
+    # A run that was missed on the last day(s) of the previous period can't be
+    # recovered from the current one: check that period too, backfill any empty
+    # weekday it still has, and sign it if it now reconciles (the run that would
+    # have signed it is the one that was missed). Then re-read the current
+    # period, since the header query above moved the server's cursor.
+    if args.date is None:
+        if _catch_up_previous_period(cp, ts, target, federal, args, write, plan) and period:
+            period = ts.reload(period)
+    if period is None and args.catch_up:
+        print("No timesheet for the current period yet, so nothing earlier to backfill.")
+        return
     if period is None:
         print("No timesheet exists for the current period yet (first day). "
               "Re-run with --save to create it and enter time.")
@@ -627,6 +723,18 @@ def main(argv=None):
     print(f"Period {period.period_no}/{period.year} ({period.schedule}) ending "
           f"{period.end_dt}, status {period.status_cd}, {len(period.lines)} line(s)"
           f"{' [server today ' + ts.server_today + ']' if ts.server_today else ''}.")
+
+    if args.catch_up:
+        missed = _missed_days(period, target)
+        if not missed:
+            print("Catch-up: every earlier weekday already has time — nothing to do.")
+            return
+        print(f"Catch-up: backfilling {len(missed)} earlier weekday(s) with no "
+              f"time: {', '.join(f'{d:%b %d}' for d in missed)}.")
+        for day in missed:
+            period, _ = _enter_day(cp, ts, period, day, federal,
+                                   CHARGE_CHOICES[args.charge], args.hours, write, plan)
+        return
 
     if period.day_index_for(target) is None:
         print(f"ERROR: {target} is not within the current period (ends {period.end_dt}). "
@@ -638,8 +746,7 @@ def main(argv=None):
     # missed run (laptop asleep, network down) is recovered by the next one —
     # then enter today. An explicit --date touches only that one day.
     if args.date is None:
-        missed = [d for d in period.weekday_dates()
-                  if d < target and not period.hours_on(period.day_index_for(d))]
+        missed = _missed_days(period, target)
         if missed:
             print(f"Self-heal: backfilling {len(missed)} earlier weekday(s) with no "
                   f"time: {', '.join(f'{d:%b %d}' for d in missed)}.")
@@ -659,24 +766,57 @@ def main(argv=None):
             print("Final working day, but --no-sign set; not signing.")
         return
 
-    # Re-load to get authoritative totals after this run's entry.
-    period = ts.load_current_period(create_if_missing=False) or period
-    expected = period.expected_hours(args.hours)
+    if not _audit_and_sign(cp, ts, period, args.hours, write):
+        sys.exit(1)
+
+
+def _missed_days(period: Period, before: date) -> list[date]:
+    return [d for d in period.weekday_dates()
+            if d < before and not period.hours_on(period.day_index_for(d))]
+
+
+def _catch_up_previous_period(cp, ts, today: date, federal, args, write, plan) -> None:
+    """Returns True if it touched the server's header cursor (caller re-reads)."""
+    prev = ts.previous_period(today)
+    if prev is None:
+        return True
+    if prev.status_cd in ("S", "P"):
+        return True                                # signed: nothing we may change
+    missed = _missed_days(prev, today)
+    print(f"Previous period {prev.period_no}/{prev.year} (ended {prev.end_dt}) is "
+          f"unsigned; {len(missed)} weekday(s) with no time"
+          f"{': ' + ', '.join(f'{d:%b %d}' for d in missed) if missed else ''}.")
+    fed = holidays.US(years=range(today.year - 1, today.year + 2))
+    for day in missed:
+        prev, _ = _enter_day(cp, ts, prev, day, fed, CHARGE_CHOICES[args.charge],
+                             args.hours, write, plan)
+    if args.no_sign:
+        print("--no-sign set; leaving the previous period unsigned.")
+        return True
+    if not _audit_and_sign(cp, ts, prev, args.hours, write):
+        print("Previous period left unsigned — fix it in Costpoint.", file=sys.stderr)
+    return True
+
+
+def _audit_and_sign(cp, ts, period: Period, hours: float, write: bool) -> bool:
+    """Reconcile weekdays × hours against what's entered, then sign. Returns
+    False if the hours don't reconcile or the save failed."""
+    period = ts.reload(period)               # authoritative totals after this run
+    expected = period.expected_hours(hours)
     total = period.total_entered()
-    print(f"\nPeriod-end audit: {len(period.weekday_dates())} weekdays × "
-          f"{hours_str(args.hours)}h = {hours_str(expected)}h expected; "
+    print(f"\nPeriod-end audit ({period.period_no}/{period.year}): "
+          f"{len(period.weekday_dates())} weekdays × "
+          f"{hours_str(hours)}h = {hours_str(expected)}h expected; "
           f"{hours_str(total)}h entered.")
     if abs(total - expected) > 1e-6:
         print("Hours don't reconcile — NOT signing. Resolve the gap and re-run "
               "with --sign-now (or wait for the next scheduled run).", file=sys.stderr)
-        sys.exit(1)
-    if period.status_cd == "S" or period.status_cd == "P":
+        return False
+    if period.status_cd in ("S", "P"):
         print(f"Period already signed/processed (status {period.status_cd}); nothing to do.")
-        return
-    if _commit(cp, ts, period, ts.sign_requests(period),
-               f"SIGN/submit period {period.period_no}/{period.year}", write):
-        return
-    sys.exit(1)
+        return True
+    return _commit(cp, ts, period, ts.sign_requests(period),
+                   f"SIGN/submit period {period.period_no}/{period.year}", write)
 
 
 if __name__ == "__main__":

@@ -28,6 +28,7 @@ DEPLOY="$HOME/Library/Application Support/costpoint-timesheet"
 LOG="$HOME/Library/Logs/costpoint-timesheet.log"
 LABEL="com.costpoint-timesheet.daily"
 TRAY_LABEL="com.costpoint-timesheet.tray"
+CATCHUP_LABEL="com.costpoint-timesheet.catchup"
 
 PYTHON="/opt/homebrew/opt/python@3.13/bin/python3.13"   # stable Homebrew path
 
@@ -39,7 +40,7 @@ mkdir -p "$DEPLOY" "$HOME/Library/Logs" "$HOME/Library/LaunchAgents"
 # leaves a second copy of the job running against stale code.
 for pl in "$HOME/Library/LaunchAgents"/*.plist(N); do
   lbl=$(/usr/libexec/PlistBuddy -c "Print :Label" "$pl" 2>/dev/null) || continue
-  [[ "$lbl" == "$LABEL" || "$lbl" == "$TRAY_LABEL" ]] && continue
+  [[ "$lbl" == "$LABEL" || "$lbl" == "$TRAY_LABEL" || "$lbl" == "$CATCHUP_LABEL" ]] && continue
   if grep -q "costpoint-timesheet" "$pl" 2>/dev/null; then
     echo "→ Removing superseded agent ${lbl}"
     launchctl bootout "gui/$(id -u)/${lbl}" 2>/dev/null || true
@@ -95,6 +96,7 @@ schedule = plan.read_schedule() or (plan.DEFAULT_HOUR, plan.DEFAULT_MINUTE)
 plan.sync_agents(force=True)
 print(f"✓ {plan.DAILY_LABEL} — weekdays at {plan.fmt_time(*schedule)}")
 print(f"✓ {plan.TRAY_LABEL} — at login")
+print(f"✓ {plan.CATCHUP_LABEL} — at login and weekdays 8:30/9:30 AM (backfill only)")
 ' )
 
 echo
